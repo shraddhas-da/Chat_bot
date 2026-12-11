@@ -412,8 +412,30 @@ def extract_video_id(url_or_id: str) -> str:
     return url_or_id  # fall back, let the API error out clearly
 
 
+def get_secret(name):
+    val = os.getenv(name)
+    if val:
+        return val
+    try:
+        return st.secrets[name]
+    except (FileNotFoundError, KeyError):
+        return None
+
+
+def get_ytt_api():
+    """Uses a residential proxy if WEBSHARE_USER / WEBSHARE_PASS are set
+    (needed on Streamlit Cloud, where YouTube blocks cloud IPs)."""
+    user, pwd = get_secret("WEBSHARE_USER"), get_secret("WEBSHARE_PASS")
+    if user and pwd:
+        from youtube_transcript_api.proxies import WebshareProxyConfig
+        return YouTubeTranscriptApi(
+            proxy_config=WebshareProxyConfig(proxy_username=user, proxy_password=pwd)
+        )
+    return YouTubeTranscriptApi()
+
+
 def fetch_transcript_entries(video_id: str):
-    ytt_api = YouTubeTranscriptApi()
+    ytt_api = get_ytt_api()
     try:
         fetched = ytt_api.fetch(video_id, languages=["en"])
     except Exception:
@@ -453,6 +475,17 @@ def build_vector_store(video_id: str):
         Document(page_content=c["text"], metadata={"start": c["start"], "video_id": video_id})
         for c in chunks
     ]
+    return FAISS.from_documents(docs, get_embeddings())
+
+
+def build_vector_store_from_text(text: str):
+    """Fallback when YouTube blocks transcript fetching: index pasted text
+    (no timestamps available)."""
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_CHAR_SIZE, chunk_overlap=CHUNK_OVERLAP
+    )
+    docs = splitter.create_documents([text])
     return FAISS.from_documents(docs, get_embeddings())
 
 
@@ -497,6 +530,21 @@ with st.sidebar:
                 st.error("No transcript could be found for this video.")
             except Exception as e:
                 st.error(f"Couldn't load this video: {e}")
+
+    with st.expander("YouTube blocked? Paste transcript instead"):
+        st.caption(
+            "On the video page: ... More → Show transcript, then copy the text."
+        )
+        pasted = st.text_area("Transcript text", height=150, key="pasted_transcript")
+        if st.button("Build from pasted text", use_container_width=True):
+            if len(pasted.strip()) < 200:
+                st.error("Paste the full transcript (too short).")
+            else:
+                with st.spinner("Building index..."):
+                    st.session_state.vector_store = build_vector_store_from_text(pasted)
+                    st.session_state.video_id = None
+                    st.session_state.messages = []
+                    st.success("Transcript loaded — ask away!")
 
     if st.session_state.get("video_id"):
         st.divider()
@@ -566,6 +614,8 @@ if question:
         seen = set()
         links = []
         for d in retrieved_docs:
+            if video_id is None or d.metadata.get("start") is None:
+                continue  # pasted transcript: no timestamps
             start = d.metadata.get("start", 0)
             bucket = int(start // 15)  # collapse near-duplicate timestamps
             if bucket in seen:
@@ -578,3 +628,4 @@ if question:
             st.caption("Sources: " + " · ".join(links))
 
     st.session_state.messages.append({"role": "assistant", "content": normalize_latex_delimiters(response)})
+
